@@ -15,8 +15,12 @@ import unicodedata
 import urllib.request
 from pathlib import Path
 
-COMMON = ("업무", "변경 목적", "영향 범위", "검증 결과", "위험도", "롤백 방안")
-PROMOTION = ("포함 PR", "변경 목적", "영향 범위", "검증 결과", "위험도", "롤백 방안", "승인")
+COMMON = ("Refs", "Checks")
+# 기준에 드는 PR에만 요구하는 칸(risk_reasons). 기준에 들지 않으면 제목째 없어도 된다.
+RISK = ("Risk", "Rollback")
+PROMOTION = ("Includes", "Checks", "Risk", "Rollback", "Approval")
+CHECKER_FILES = ("pr_check.py", "issue_check.py", "commit-msg")  # 검사기와 커밋 훅. 폴더가 달라도 파일 이름으로 본다
+CONFIG = ".github/convention/config.json"
 REMOVAL_LABEL = "marker-removal-approved"
 
 # GitHub 렌더링과 같게 1~3칸 들여쓴 제목도 칸으로 친다. 4칸부터는 코드 블록이다.
@@ -32,7 +36,7 @@ PLACEHOLDER = re.compile(r"^<[^<>]*>$")
 PLACEHOLDER_ROW = re.compile(r"^<[^<>]*>(?:\s*:\s*<[^<>]*>)+$")
 HTML_TAG = re.compile(r"^</?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?/?>$")  # `<br>`, `<img …>`, `<details>`는 안내문이 아니다.
 EMPTY_MESSAGE = "(빈 메시지)"
-# Ready PR의 `[ ]` 항목은 `: ` 뒤를 확인 시점 어휘로 시작해야 한다(양식 문서의 검증 결과).
+# Ready PR의 `[ ]` 항목은 `: ` 뒤를 확인 시점 어휘로 시작해야 한다(양식 문서의 Checks).
 PENDING = ("병합 뒤", "승격 뒤", "설정 뒤")
 # 인용문 안의 항목도 GitHub에서 체크박스다.
 UNCHECKED = re.compile(r"^\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+\[ \](?:\s(.*))?$")
@@ -207,12 +211,18 @@ def has_content(text):
     return False
 
 
+def empty_sections(found, required):
+    """빈 칸의 묶음들. `required`의 튜플은 그 가운데 하나만 채우면 되는 칸이다(Issue의 `What`이나 `How`)."""
+    groups = [(name,) if isinstance(name, str) else name for name in required]
+    return [names for names in groups if not any(has_content(found.get(name, "")) for name in names)]
+
+
 def check_body(body, required, kind="본문"):
     """빠진 칸마다 오류. 닫히지 않은 줄 맨 앞 `<!--`가 칸을 숨겼으면 그 줄을 알려 준다."""
     found, hidden = parse(body)
-    empty = [name for name in required if not has_content(found.get(name, ""))]
-    errors = [f"{kind} 칸이 비어 있음: {name}" for name in empty]
-    if hidden and any(name not in found or name == hidden[1] for name in empty):
+    empty = empty_sections(found, required)
+    errors = [f"{kind} 칸이 비어 있음: {' 또는 '.join(names)}" for names in empty]
+    if hidden and any(all(name not in found for name in names) or hidden[1] in names for names in empty):
         errors.append(f"{hidden[0]}번째 줄의 `<!--`가 닫히지 않아 그 아래가 모두 숨겨짐. `-->`로 닫는다")
     return errors
 
@@ -229,23 +239,53 @@ def drop_inline_code(text):
 
 
 def check_pending(body):
-    """`검증 결과`의 `[ ]` 중 첫 `: ` 바로 뒤가 확인 시점 어휘가 아닌 항목마다 오류.
+    """`Checks`의 `[ ]` 중 첫 `: ` 바로 뒤가 확인 시점 어휘가 아닌 항목마다 오류.
 
     인라인 코드 안의 `: `와 어휘는 보지 않는다. 펜스 판정은 본문 칸 판정(scan)과 같다.
     """
     found, _, fenced = scan(body)
-    errors, skip = [], fenced.get("검증 결과", set())
-    for index, line in enumerate(found.get("검증 결과", "").splitlines()):
+    errors, skip = [], fenced.get("Checks", set())
+    for index, line in enumerate(found.get("Checks", "").splitlines()):
         match = None if index in skip else UNCHECKED.match(line)
         if not match:
             continue
         text = (match.group(1) or "").strip()
         _, colon, rest = drop_inline_code(text).partition(": ")
         if not (colon and PENDING_START.match(rest.lstrip())):
-            errors.append(f"Ready PR의 검증 결과에 확인 시점 없는 `[ ]` 항목: {text!r}. "
+            errors.append(f"Ready PR의 `Checks`에 확인 시점 없는 `[ ]` 항목: {text!r}. "
                           f"근거를 붙여 `[x]`로 바꾸거나, PR에서 판정할 수 없는 조건이면 첫 `: ` 바로 뒤를 "
                           f"{', '.join(PENDING)} 중 하나로 시작한다(`병합 뒤처리`처럼 붙여 쓰지 않음). 근거를 붙일 수 없으면 Draft로 두고 `## Ready 전 멈춤` 코멘트로 보고한다")
     return errors
+
+
+def changed_files(base, head):
+    """PR이 바꾼 파일 경로. 이름을 바꾼 파일은 옛 경로와 새 경로를 모두 낸다(옮겨서 기준을 피하지 못하게)."""
+    return [path for path in git("diff", "--name-only", "--no-renames", "-z", f"{base}...{head}").stdout.split("\0") if path]
+
+
+def risk_paths(base):
+    """대상 브랜치 판의 저장소 설정에 적은 경로(`risk_paths`). PR이 설정을 고쳐도 판정은 바뀌지 않는다.
+
+    파일이나 항목이 없거나 읽을 수 없으면 빈 목록이다.
+    """
+    try:
+        paths = json.loads(git("show", f"{base}:{CONFIG}").stdout).get("risk_paths", [])
+    except (ValueError, AttributeError):
+        return []
+    return [path for path in paths if isinstance(path, str) and path] if isinstance(paths, list) else []
+
+
+def risk_reasons(base_ref, deploy, files, paths):
+    """`Risk`와 `Rollback`을 요구하는 까닭들(양식 문서의 PR 본문). 비어 있으면 두 칸은 없어도 된다."""
+    reasons = ["배포 브랜치로 가는 PR"] if base_ref == deploy else []
+    kinds = (("`.github/` 아래를 고침", lambda path: path.startswith(".github/")),
+             ("검사기나 커밋 훅을 고침", lambda path: path.rsplit("/", 1)[-1] in CHECKER_FILES),
+             ("저장소 설정의 `risk_paths`에 적은 경로를 고침", lambda path: path.startswith(tuple(paths))))
+    for label, hit in kinds:
+        found = next((path for path in files if hit(path)), None)
+        if found:
+            reasons.append(f"{label}(`{found}`)")
+    return reasons
 
 
 def is_hotfix(rules, branch):
@@ -579,10 +619,14 @@ def run(rules, event, deploy, integration):
     internal = same_repository(pr)
     promotion = internal and base_ref == deploy and head_ref == integration
     errors = check_target(rules, base_ref, head_ref, deploy, integration, internal)
-    errors += check_body(pr.get("body"), PROMOTION if promotion else COMMON)
+    reasons = [] if promotion else risk_reasons(base_ref, deploy, changed_files(base, head), risk_paths(base))
+    body_errors = check_body(pr.get("body"), PROMOTION if promotion else COMMON + (RISK if reasons else ()))
+    if any(error.endswith(tuple(f": {name}" for name in RISK)) for error in body_errors) and reasons:
+        body_errors.append(f"`Risk`와 `Rollback`을 적어야 하는 PR이다: {', '.join(reasons)}")
+    errors += body_errors
     errors += check_marker(rules, base, head, labels)
     warnings = base_warnings + check_title(rules, pr.get("title"), promotion, deploy, integration)
-    if not promotion and not pr.get("draft") and pr.get("state", "open") == "open":  # 승격 PR의 검증 결과 형식은 정하지 않았다.
+    if not promotion and not pr.get("draft") and pr.get("state", "open") == "open":  # 승격 PR의 `Checks`는 `[ ]`의 형식을 검사하지 않는다.
         errors += check_pending(pr.get("body"))
         if pr.get("number") is not None:  # Draft에서는 반려 기록을 남기는 중일 수 있어 Ready일 때만 본다.
             rejection_errors, rejection_warnings = check_rejection(pr["number"])
